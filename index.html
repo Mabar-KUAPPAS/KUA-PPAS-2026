@@ -2355,19 +2355,17 @@ function syncYearChips(yr){
 const GAS_URL = "https://script.google.com/macros/s/AKfycbyhroankhp_GDfg9dqDiTcUpEVyjYTcYEr2iO2KGofdZEwy_g7FHi52AX076cE4fp6S_w/exec";
 const USE_GAS = true;
 
-/* Pemanggil universal GAS — support google.script.run & fetch */
-function callGAS(funcName, params, onSuccess, onFailure){
-  if(!USE_GAS){ if(onSuccess) onSuccess({success:false,message:"Mode offline"}); return; }
-  if(typeof google!=="undefined" && google.script){
-    google.script.run
-      .withSuccessHandler(onSuccess||function(){})
-      .withFailureHandler(onFailure||function(e){console.error("GAS:",e);})
-      [funcName](params);
-  } else {
-    fetch(GAS_URL,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({fn:funcName,params})})
-      .then(r=>r.json()).then(onSuccess||function(){})
-      .catch(onFailure||function(e){console.error("Fetch:",e);});
-  }
+function callGAS(action, data) {
+  // Use FormData instead of JSON to avoid preflight
+  const formData = new FormData();
+  formData.append('action', action);
+  formData.append('data', JSON.stringify(data));
+  
+  return fetch('https://script.google.com/macros/s/AKfycbyhroankhp_GDfg9dqDiTcUpEVyjYTcYEr2iO2KGofdZEwy_g7FHi52AX076cE4fp6S_w/exec', {
+    method: 'POST',
+    body: formData,
+    // Don't set Content-Type header - browser will set it with boundary
+  }).then(response => response.json());
 }
 
 /* ── LOGIN — verifikasi via GAS + fallback lokal ── */
