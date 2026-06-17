@@ -1268,171 +1268,13 @@ function closeSidebar(){
 /* ─────────────────────────────────────────────────────────
    LOGIN / LOGOUT
 ───────────────────────────────────────────────────────── */
-// ── KONFIGURASI GAS ──────────────────────────────────────────
-// Ganti dengan URL deploy Web App Anda setelah deploy di Apps Script
-const GAS_URL = "https://script.google.com/macros/s/AKfycbyhroankhp_GDfg9dqDiTcUpEVyjYTcYEr2iO2KGofdZEwy_g7FHi52AX076cE4fp6S_w/exec";
-const USE_GAS = true; // Set false untuk testing offline
-
-/* Wrapper pemanggil fungsi GAS */
-function callGAS(funcName, params, onSuccess, onFailure) {
-  if (!USE_GAS) { if (onSuccess) onSuccess({ success: false, message: "Mode offline" }); return; }
-
-  // Dalam Apps Script: gunakan google.script.run langsung
-  if (typeof google !== "undefined" && google.script && google.script.run) {
-    // google.script.run HANYA bisa kirim satu argumen, jadi bungkus ke objek
-    // Fungsi GAS sudah mendukung format params tunggal (objek)
-    const runner = google.script.run
-      .withSuccessHandler(onSuccess || function(){})
-      .withFailureHandler(onFailure || function(e){ console.error("GAS Error:", e); });
-    // Panggil fungsi dengan params sebagai satu-satunya argumen
-    if (typeof runner[funcName] === "function") {
-      runner[funcName](params);
-    } else {
-      console.error("Fungsi GAS tidak ditemukan:", funcName);
-      if (onFailure) onFailure(new Error("Fungsi tidak ditemukan: " + funcName));
-    }
-    return;
-  }
-
-  // Luar Apps Script (hosting eksternal, file lokal, iframe):
-  // GAS Web App dengan doPost() — WAJIB pakai redirect:follow agar tidak kena CORS pre-flight
-  if (!GAS_URL || GAS_URL.indexOf("GANTI_URL") !== -1) {
-    console.warn("callGAS: GAS_URL belum dikonfigurasi, skip:", funcName);
-    if (onSuccess) onSuccess({ success: false, message: "GAS_URL belum diisi" });
-    return;
-  }
-
-  // Kirim sebagai application/x-www-form-urlencoded agar browser tidak kirim pre-flight OPTIONS
-  // GAS doPost() menerima e.postData.contents berisi JSON
-  const body = JSON.stringify({ fn: funcName, params: params || {} });
-
-  fetch(GAS_URL, {
-    method: "POST",
-    redirect: "follow",            // WAJIB — GAS selalu redirect ke URL akhir
-    mode: "cors",
-    // Hindari Content-Type: application/json agar tidak trigger pre-flight CORS
-    // Gunakan text/plain; GAS doPost tetap bisa JSON.parse(e.postData.contents)
-    headers: { "Content-Type": "text/plain;charset=utf-8" },
-    body: body
-  })
-  .then(function(r) {
-    if (!r.ok) throw new Error("HTTP " + r.status + ": " + r.statusText);
-    return r.text();
-  })
-  .then(function(text) {
-    let result;
-    try { result = JSON.parse(text); }
-    catch(e) { throw new Error("Response bukan JSON: " + text.substring(0, 200)); }
-    if (onSuccess) onSuccess(result);
-  })
-  .catch(function(e) {
-    console.error("callGAS Fetch Error [" + funcName + "]:", e.message);
-    if (onFailure) onFailure(e);
-    else showToast("⚠ Koneksi GAS gagal: " + e.message, "error");
-  });
-}
-
-function handleLogin(){
-  let u = document.getElementById("login-username").value.trim();
-  let p = document.getElementById("login-password").value;
-  // Login lokal tetap berfungsi (fallback cepat)
-  if(u==="admin" && p==="admin123"){
-    _doLogin(u);
-    callGAS("logActivity", { aksi:"LOGIN", user:u, keterangan:"Login berhasil", tahun:"", opdNama:"", dokumen:"" });
-    return;
-  }
-  // Verifikasi via GAS
-  if(USE_GAS && GAS_URL.indexOf("GANTI_URL") === -1){
-    callGAS("verifyLogin", { username: u, password: p },
-      function(result){
-        if(result && result.success){ _doLogin(u); }
-        else {
-          showToast((result && result.message) || "Login gagal! Username/password salah","error");
-          document.getElementById("login-password").value="";
-          document.getElementById("login-password").focus();
-        }
-      },
-      function(){
-        showToast("Server GAS tidak tersedia. Coba login lokal.","error");
-      }
-    );
-  } else {
-    showToast("Login gagal! Gunakan admin / admin123","error");
-    document.getElementById("login-password").value="";
-    document.getElementById("login-password").focus();
-  }
-}
-let _currentUser = "admin"; // Simpan user yang sedang login
-
-function _doLogin(username){
-  _currentUser = username || "admin";
-  document.getElementById("login-overlay").style.display = "none";
-  document.getElementById("app-container").style.display = "block";
-  // Update label username di topbar jika ada
-  let userLabel = document.getElementById("topbar-username");
-  if (userLabel) userLabel.textContent = _currentUser;
-  loadFromLocal();
-  initApp();
-  syncFromGAS_();
-}
-function _doLogoutUI(){
-  document.getElementById("app-container").style.display="none";
-  document.getElementById("login-overlay").style.display="flex";
-  document.getElementById("login-username").value="";
-  document.getElementById("login-password").value="";
-  _currentUser = "admin";
-}
-function handleLogout(){
-  if(!confirm("Keluar dari aplikasi? Data akan disinkronisasi ke Cloud terlebih dahulu.")) return;
-  showToast("Menyinkronisasi data ke Cloud…");
-
-  // Kirim data arsip ringan (tanpa fileData untuk hemat bandwidth)
-  let allArsip = [...dokumenPerencanaan, ...dokumenPenganggaran, ...dokumenPendukung]
-    .map(function(d){ return { id:d.id, nama:d.nama, fileName:d.fileName, tahun:d.tahun,
-      opdId:d.opdId, opdNama:d.opdNama, kat:d.kat||d.type, tglUpload:d.tglUpload,
-      driveFileId:d.driveFileId||"", driveFileUrl:d.driveFileUrl||"", fileSize:d.fileSize||0 }; });
-
-  let pct = getCompletionPct ? getCompletionPct() : 0;
-  let cs  = checklistStatus[selectedYear] || {};
-  let all = Object.values(cs).flat();
-  let stats = {
-    tahun: selectedYear, totalDokumen: all.length,
-    dokumenLengkap: all.filter(function(i){ return i.status==="lengkap"; }).length,
-    pctKelengkapan: pct, totalOPD: opdList.length, totalArsip: allArsip.length
-  };
-
-  // Sinkronisasi paralel — tidak blokir logout
-  let syncDone = 0;
-  function checkDone(){ syncDone++; if(syncDone>=2){ showToast("✅ Sinkronisasi selesai"); setTimeout(_doLogoutUI, 800); } }
-
-  callGAS("syncArsipFull",  { arsipDocs: allArsip, updatedBy: _currentUser }, checkDone, checkDone);
-  callGAS("updateDashboard",{ stats: stats, updatedBy: _currentUser }, checkDone, checkDone);
-
-  // Fallback: logout setelah 8 detik jika GAS tidak merespons
-  setTimeout(function(){ if(syncDone < 2){ showToast("⚠ Timeout sinkronisasi, keluar paksa","error"); _doLogoutUI(); } }, 8000);
-}
-/* Ambil data dari GAS saat login */
-function syncFromGAS_(){
-  if(!USE_GAS || !GAS_URL || GAS_URL.indexOf("GANTI_URL") !== -1) return;
-  callGAS("getAppData", {}, function(result){
-    if(!result || !result.success) return;
-    if(result.opdList && Array.isArray(result.opdList) && result.opdList.length >= opdList.length){
-      opdList = result.opdList;
-      saveToLocal();
-      if(typeof populateOpdDropdowns === "function") populateOpdDropdowns();
-      if(typeof renderOPD === "function") renderOPD();
-    }
-    showToast("☁ Cloud: " + (result.arsipCount||0) + " arsip, " + (result.logCount||0) + " log", "success");
-  }, function(e){
-    console.warn("syncFromGAS_ gagal:", e.message || e);
-  });
-}
+// handleLogin & handleLogout — digantikan oleh GAS Integration di bawah
 
 /* ─────────────────────────────────────────────────────────
    PREVIEW MODAL
 ───────────────────────────────────────────────────────── */
 let _previewDownloadFn = null;
-function openPreviewModal(fileData, fileName, fileSize, driveFileId){
+function openPreviewModal(fileData, fileName, fileSize){
   let modal = document.getElementById("preview-modal");
   document.getElementById("preview-filename").textContent = fileName||"File";
   let sizeStr = fmtFileSize(fileSize);
@@ -1446,40 +1288,21 @@ function openPreviewModal(fileData, fileName, fileSize, driveFileId){
 
   // Body content
   let body = document.getElementById("preview-body");
-  if(!fileData && !driveFileId){
+  if(!fileData){
     body.innerHTML = `<div class="preview-no-support"><i class="ti ti-cloud-off"></i><p>File ini belum diunggah secara fisik (contoh data).<br>Upload file nyata untuk melihat preview.</p></div>`;
   } else if(['jpg','jpeg','png','gif','webp'].includes(ext)){
     body.innerHTML = `<img src="${fileData}" alt="${fileName}">`;
   } else if(ext==='pdf'){
-    if(driveFileId){
-      // ✅ Gunakan Google Drive preview — mendukung PDF besar tanpa batas
-      body.innerHTML = `<iframe src="https://drive.google.com/file/d/${driveFileId}/preview" title="${fileName}" allow="autoplay"></iframe>`;
-    } else if(fileData && fileData.length < 5*1024*1024){
-      // File kecil (<5MB base64): render langsung via Blob URL agar browser tidak blokir
-      let byteStr = atob(fileData.split(',')[1]||fileData);
-      let ab = new ArrayBuffer(byteStr.length);
-      let ia = new Uint8Array(ab);
-      for(let i=0;i<byteStr.length;i++) ia[i]=byteStr.charCodeAt(i);
-      let blob = new Blob([ab], {type:'application/pdf'});
-      let blobUrl = URL.createObjectURL(blob);
-      body.innerHTML = `<iframe src="${blobUrl}" title="${fileName}"></iframe>`;
-    } else {
-      // File besar tanpa Drive ID — tampilkan pesan & tombol download
-      body.innerHTML = `<div class="preview-no-support"><i class="ti ti-file-type-pdf" style="font-size:3rem;color:#e53935;"></i><p>File PDF ini terlalu besar untuk ditampilkan langsung.<br>Klik <strong>Unduh</strong> untuk membuka, atau upload ulang agar tersinkron ke Google Drive.</p></div>`;
-    }
+    body.innerHTML = `<iframe src="${fileData}" title="${fileName}"></iframe>`;
   } else {
     body.innerHTML = `<div class="preview-no-support"><i class="ti ti-eye-off"></i><p>Preview tidak tersedia untuk format <strong>${ext.toUpperCase()}</strong>.<br>Klik <strong>Unduh</strong> untuk membuka file.</p></div>`;
   }
 
   // Download button
   let dlBtn = document.getElementById("preview-download-btn");
-  if(fileData || driveFileId){
+  if(fileData){
     dlBtn.style.display="inline-flex";
-    if(driveFileId){
-      _previewDownloadFn = ()=>{ window.open("https://drive.google.com/uc?export=download&id="+driveFileId,"_blank"); };
-    } else {
-      _previewDownloadFn = ()=>{ let a=document.createElement('a');a.href=fileData;a.download=fileName;a.click(); };
-    }
+    _previewDownloadFn = ()=>{ let a=document.createElement('a');a.href=fileData;a.download=fileName;a.click(); };
     dlBtn.onclick = _previewDownloadFn;
   } else {
     dlBtn.style.display="none";
@@ -1570,99 +1393,10 @@ function _renderKategoriSection(katKey, items, getDocFn, onLengkap, onBelum, onT
 /* ─────────────────────────────────────────────────────────
    CHECKLIST GLOBAL (non-per-OPD)
 ───────────────────────────────────────────────────────── */
-function setStatusManual(kat, nama, status){
-  let cs = checklistStatus[selectedYear]?.[kat];
-  if(!cs) return;
-  let idx = cs.findIndex(d=>d.nama===nama);
-  if(idx!==-1){
-    cs[idx].status = status;
-    if(status!=="lengkap" && dokumenFiles[selectedYear]?.[kat]?.[nama]?.tersedia)
-      dokumenFiles[selectedYear][kat][nama] = { tersedia:false, fileName:"", fileData:null, fileSize:0, tglUpload:"" };
-    saveToLocal(); renderChecklist(); renderDashboardStats();
-  }
-  // Sync ke GAS Sheet (async)
-  if(USE_GAS && GAS_URL.indexOf("GANTI_URL") === -1){
-    callGAS("saveChecklist", {
-      tahun: selectedYear, opdId: "", opdNama: "General",
-      kategori: kat, dokumenNama: nama, status: status,
-      fileName: dokumenFiles[selectedYear]?.[kat]?.[nama]?.fileName || "",
-      updatedBy: _currentUser
-    });
-  }
-}
+// setStatusManual — digantikan GAS Integration di bawah
 
-function uploadDokumenWajib(kat, namaDokumen){
-  let inp = document.createElement("input"); inp.type="file";
-  inp.onchange = function(e){
-    let file = e.target.files[0]; if(!file) return;
-    let reader = new FileReader();
-    reader.onload = function(ev){
-      let today = new Date().toISOString().slice(0,10);
-      let arsipId = selectedYear+"_"+kat+"_"+namaDokumen.replace(/\s/g,"_");
-      dokumenFiles[selectedYear][kat][namaDokumen] = { tersedia:true, fileName:file.name, fileData:ev.target.result, fileSize:file.size, tglUpload:today, arsipId };
-      let item = checklistStatus[selectedYear][kat].find(d=>d.nama===namaDokumen);
-      if(item){ item.status="lengkap"; item.arsipId=arsipId; }
-      // Auto-arsip: general -> perencanaan, lainnya sesuai kat
-      arsipkanDariCeklist({ id:arsipId, nama:namaDokumen, fileName:file.name, fileData:ev.target.result,
-        fileSize:file.size, tglUpload:today, kat, opdId:"", opdNama:"(General)" });
-      saveToLocal(); renderChecklist(); renderDashboardStats();
-      showToast(`${namaDokumen} berhasil diupload & terarsip · ${fmtFileSize(file.size)}`);
-
-      // ── UPLOAD KE GOOGLE DRIVE ──
-      if(USE_GAS && GAS_URL.indexOf("GANTI_URL") === -1){
-        showToast("Mengarsip ke Drive…");
-        callGAS("uploadFile", {
-          fileBase64: ev.target.result, fileName: file.name,
-          mimeType: file.type || "application/octet-stream",
-          tahun: selectedYear, opdNama: "General",
-          kategori: kat, dokumenNama: namaDokumen, uploadedBy: _currentUser
-        }, function(result){
-          if(result && result.success){
-            dokumenFiles[selectedYear][kat][namaDokumen].driveFileId  = result.fileId;
-            dokumenFiles[selectedYear][kat][namaDokumen].driveFileUrl = result.fileUrl;
-            // Update arsip juga
-            let arr = kat==="perencanaan" ? dokumenPerencanaan : kat==="penganggaran" ? dokumenPenganggaran : dokumenPendukung;
-            let ai = arr.findIndex(d=>d.id===arsipId);
-            if(ai !== -1){ arr[ai].driveFileId = result.fileId; arr[ai].driveFileUrl = result.fileUrl; }
-            saveToLocal();
-            showToast("✅ Terarsip di Drive: " + file.name);
-          } else {
-            showToast("⚠ Upload Drive gagal: " + (result && result.message), "error");
-          }
-        });
-        // ── LOG CEKLIST KE SHEET ──
-        callGAS("saveChecklist", {
-          tahun: selectedYear, opdId: "", opdNama: "General",
-          kategori: kat, dokumenNama: namaDokumen,
-          status: "lengkap", fileName: file.name, updatedBy: _currentUser
-        });
-      }
-    };
-    reader.readAsDataURL(file);
-  };
-  inp.click();
-}
-function deleteDokumenWajib(kat, namaDokumen){
-  if(confirm(`Hapus file ${namaDokumen}?`)){
-    let stored = dokumenFiles[selectedYear]?.[kat]?.[namaDokumen];
-    let arsipId = stored?.arsipId || selectedYear+"_"+kat+"_"+namaDokumen.replace(/\s/g,"_");
-    dokumenFiles[selectedYear][kat][namaDokumen] = { tersedia:false, fileName:"", fileData:null, fileSize:0, tglUpload:"" };
-    let item = checklistStatus[selectedYear][kat].find(d=>d.nama===namaDokumen);
-    if(item) item.status="belum";
-    hapusArsipDariCeklist(arsipId);
-    saveToLocal(); renderChecklist(); renderDashboardStats();
-    showToast(`${namaDokumen} dihapus`);
-  }
-}
-function viewDokumenWajib(kat, nama){
-  let d = dokumenFiles[selectedYear]?.[kat]?.[nama];
-  openPreviewModal(d?.fileData||null, d?.fileName||nama, d?.fileSize||0, d?.driveFileId||null);
-}
-function downloadDokumenWajib(kat, nama){
-  let d = dokumenFiles[selectedYear]?.[kat]?.[nama];
-  if(d?.fileData){ let a=document.createElement('a'); a.href=d.fileData; a.download=d.fileName; a.click(); showToast(`Mengunduh ${nama}`); }
-  else showToast("File belum tersedia","error");
-}
+// uploadDokumenWajib, deleteDokumenWajib, viewDokumenWajib, downloadDokumenWajib
+// — digantikan oleh GAS Integration di bawah
 
 function renderChecklist(){
   let cont = document.getElementById("checklist-container"); if(!cont) return;
@@ -1878,88 +1612,8 @@ function renderCeklistOPD(){
     ${sectionHTML}`;
 }
 
-function setOPDStatus(opdId, kat, nama, status){
-  ensureOPDStore(selectedYear, opdId);
-  let arr = opdChecklistStatus[selectedYear][opdId][kat];
-  if(!arr) return;
-  let idx = arr.findIndex(d=>d.nama===nama);
-  if(idx!==-1){
-    arr[idx].status = status;
-    if(status!=="lengkap" && opdDokumenFiles[selectedYear]?.[opdId]?.[kat]?.[nama]?.tersedia)
-      opdDokumenFiles[selectedYear][opdId][kat][nama] = { tersedia:false, fileName:"", fileData:null, fileSize:0, tglUpload:"" };
-    saveToLocal(); renderCeklistOPD();
-  }
-}
-function uploadOPDDoc(opdId, kat, namaDokumen){
-  let inp = document.createElement("input"); inp.type="file";
-  inp.onchange = function(e){
-    let file = e.target.files[0]; if(!file) return;
-    let reader = new FileReader();
-    reader.onload = function(ev){
-      let today = new Date().toISOString().slice(0,10);
-      let arsipId = selectedYear+"_"+opdId+"_"+kat+"_"+namaDokumen.replace(/\s/g,"_");
-      ensureOPDStore(selectedYear, opdId);
-      if(!opdDokumenFiles[selectedYear][opdId][kat]) opdDokumenFiles[selectedYear][opdId][kat]={};
-      opdDokumenFiles[selectedYear][opdId][kat][namaDokumen] = { tersedia:true, fileName:file.name, fileData:ev.target.result, fileSize:file.size, tglUpload:today, arsipId };
-      let arr = opdChecklistStatus[selectedYear][opdId][kat];
-      if(arr){ let item=arr.find(d=>d.nama===namaDokumen); if(item){ item.status="lengkap"; item.arsipId=arsipId; } }
-      // Auto-arsip ke menu Arsip Dokumen
-      let opd = opdList.find(o=>o.id===opdId);
-      arsipkanDariCeklist({ id:arsipId, nama:namaDokumen, fileName:file.name, fileData:ev.target.result,
-        fileSize:file.size, tglUpload:today, kat, opdId, opdNama:opd?.nama||opdId });
-      saveToLocal(); renderCeklistOPD();
-      showToast(`${namaDokumen} diupload & terarsip (${fmtFileSize(file.size)})`);
-
-      // ── UPLOAD KE GOOGLE DRIVE ──
-      if(USE_GAS && GAS_URL.indexOf("GANTI_URL") === -1){
-        callGAS("uploadFile", {
-          fileBase64: ev.target.result, fileName: file.name,
-          mimeType: file.type || "application/octet-stream",
-          tahun: selectedYear, opdNama: opd?.nama||opdId,
-          kategori: kat, dokumenNama: namaDokumen, uploadedBy: _currentUser
-        }, function(result){
-          if(result && result.success){
-            opdDokumenFiles[selectedYear][opdId][kat][namaDokumen].driveFileId  = result.fileId;
-            opdDokumenFiles[selectedYear][opdId][kat][namaDokumen].driveFileUrl = result.fileUrl;
-            saveToLocal();
-            showToast("✅ Terarsip di Drive: " + file.name);
-          } else {
-            showToast("⚠ Upload Drive gagal: " + (result && result.message), "error");
-          }
-        });
-        callGAS("saveChecklist", {
-          tahun: selectedYear, opdId: opdId, opdNama: opd?.nama||opdId,
-          kategori: kat, dokumenNama: namaDokumen,
-          status: "lengkap", fileName: file.name, updatedBy: _currentUser
-        });
-      }
-    };
-    reader.readAsDataURL(file);
-  };
-  inp.click();
-}
-function viewOPDDoc(opdId, kat, nama){
-  let d = opdDokumenFiles[selectedYear]?.[opdId]?.[kat]?.[nama];
-  openPreviewModal(d?.fileData||null, d?.fileName||nama, d?.fileSize||0, d?.driveFileId||null);
-}
-function downloadOPDDoc(opdId, kat, nama){
-  let d = opdDokumenFiles[selectedYear]?.[opdId]?.[kat]?.[nama];
-  if(d?.fileData){ let a=document.createElement('a');a.href=d.fileData;a.download=d.fileName;a.click(); }
-  else showToast("File belum tersedia","error");
-}
-function deleteOPDDoc(opdId, kat, nama){
-  if(confirm(`Hapus file ${nama}?`)){
-    ensureOPDStore(selectedYear, opdId);
-    let stored = opdDokumenFiles[selectedYear]?.[opdId]?.[kat]?.[nama];
-    let arsipId = stored?.arsipId || selectedYear+"_"+opdId+"_"+kat+"_"+nama.replace(/\s/g,"_");
-    if(opdDokumenFiles[selectedYear][opdId][kat])
-      opdDokumenFiles[selectedYear][opdId][kat][nama] = { tersedia:false, fileName:"", fileData:null, fileSize:0, tglUpload:"" };
-    let arr = opdChecklistStatus[selectedYear][opdId][kat];
-    if(arr){ let item=arr.find(d=>d.nama===nama); if(item) item.status="belum"; }
-    hapusArsipDariCeklist(arsipId);
-    saveToLocal(); renderCeklistOPD(); showToast(`${nama} dihapus`);
-  }
-}
+// setOPDStatus, uploadOPDDoc, viewOPDDoc, downloadOPDDoc, deleteOPDDoc
+// — digantikan oleh GAS Integration di bawah
 
 /* ─────────────────────────────────────────────────────────
    MANAGE DOKUMEN PER OPD (di halaman Kelola OPD)
@@ -2219,56 +1873,8 @@ function renderArsip(){
   document.getElementById("search-result-info").textContent = `📁 ${peren.length+pengang.length+pend.length} dokumen ditemukan pada tahun ${tahun}`;
 }
 
-function viewArsipDoc(id){ let d=[...dokumenPerencanaan,...dokumenPenganggaran,...dokumenPendukung].find(d=>d.id===id); openPreviewModal(d?.fileData||null, d?.fileName||d?.nama||"File", 0, d?.driveFileId||null); }
-function downloadArsipDoc(id){ let d=[...dokumenPerencanaan,...dokumenPenganggaran,...dokumenPendukung].find(d=>d.id===id); if(d?.fileData){ let a=document.createElement('a');a.href=d.fileData;a.download=d.fileName;a.click();showToast("Download dimulai"); } }
-function deleteArsipDoc(id, fromCeklist=false){
-  let msg = fromCeklist
-    ? "Hapus dari arsip? File di ceklist tidak akan terhapus."
-    : "Hapus dokumen ini?";
-  if(confirm(msg)){
-    [dokumenPerencanaan,dokumenPenganggaran,dokumenPendukung].forEach(arr=>{ let i=arr.findIndex(d=>d.id===id); if(i!==-1) arr.splice(i,1); });
-    saveToLocal(); renderArsip(); showToast("Dokumen dihapus dari arsip");
-  }
-}
-function uploadDocument(){
-  let file = document.getElementById("upload-file-input").files[0];
-  let type = document.getElementById("doc-type-select").value;
-  let tahun= document.getElementById("doc-year-select").value;
-  let opdId= document.getElementById("doc-opd-select").value;
-  if(!file){ showToast("Pilih file terlebih dahulu","error"); return; }
-  if(!opdId){ showToast("Pilih OPD terlebih dahulu","error"); return; }
-  let opd = opdList.find(o=>o.id===opdId);
-  let reader = new FileReader();
-  reader.onload = e => {
-    let doc = { id:"doc_"+Date.now(), nama:file.name, tahun, opdId, opdNama:opd?.nama||"", fileName:file.name, fileData:e.target.result, tglUpload:new Date().toISOString().slice(0,10) };
-    if(type==="perencanaan") dokumenPerencanaan.push(doc);
-    else if(type==="penganggaran") dokumenPenganggaran.push(doc);
-    else dokumenPendukung.push(doc);
-    saveToLocal(); renderArsip(); renderDashboardStats();
-    showToast(`Upload ${file.name} berhasil (${opd?.singkatan||opd?.nama}) · ${tahun}`);
-    document.getElementById("upload-file-input").value="";
-
-    // ── UPLOAD KE GOOGLE DRIVE ──
-    if(USE_GAS && GAS_URL.indexOf("GANTI_URL") === -1){
-      callGAS("uploadFile", {
-        fileBase64: e.target.result, fileName: file.name,
-        mimeType: file.type || "application/octet-stream",
-        tahun: tahun, opdNama: opd?.nama||opdId,
-        kategori: type, dokumenNama: file.name, uploadedBy: _currentUser
-      }, function(result){
-        if(result && result.success){
-          doc.driveFileId  = result.fileId;
-          doc.driveFileUrl = result.fileUrl;
-          saveToLocal();
-          showToast("✅ Arsip Drive berhasil: " + file.name);
-        } else {
-          showToast("⚠ Arsip Drive gagal: " + (result && result.message), "error");
-        }
-      });
-    }
-  };
-  reader.readAsDataURL(file);
-}
+// viewArsipDoc, downloadArsipDoc, deleteArsipDoc, uploadDocument
+// — digantikan oleh GAS Integration di bawah
 
 /* ─────────────────────────────────────────────────────────
    REGULASI
@@ -2369,57 +1975,8 @@ function renderOPD(){
   }).join('');
 }
 
-function _syncOPDListToGAS(){
-  if(!USE_GAS || !GAS_URL || GAS_URL.indexOf("GANTI_URL") !== -1) return;
-  callGAS("saveOPDList", { opdList: opdList, updatedBy: _currentUser }, function(r){
-    if(r && r.success) showToast("☁ OPD tersinkron ke Spreadsheet", "success");
-  });
-}
-
-function addOPD(){
-  let nama = document.getElementById("new-opd-nama").value.trim();
-  let sing = document.getElementById("new-opd-singkatan").value.trim().toUpperCase();
-  if(!nama){ showToast("Nama OPD wajib diisi","error"); return; }
-  if(opdList.find(o=>o.nama.toLowerCase()===nama.toLowerCase())){
-    showToast("OPD dengan nama ini sudah ada","error"); return;
-  }
-  opdList.push({ id:"opd_"+Date.now(), nama, singkatan:sing });
-  saveToLocal(); renderOPD(); populateOpdDropdowns();
-  document.getElementById("new-opd-nama").value="";
-  document.getElementById("new-opd-singkatan").value="";
-  showToast(`OPD "${nama}" berhasil ditambahkan`);
-  _syncOPDListToGAS();
-}
-
-function editOPD(i){
-  let opd = opdList[i];
-  let nama = prompt("Edit nama OPD:", opd.nama);
-  if(nama===null) return;
-  nama = nama.trim();
-  if(!nama){ showToast("Nama tidak boleh kosong","error"); return; }
-  let sing = prompt("Edit singkatan OPD:", opd.singkatan||"");
-  if(sing===null) return;
-  opdList[i].nama = nama;
-  opdList[i].singkatan = sing.trim().toUpperCase();
-  // Update nama di semua dokumen yang sudah ada
-  [...dokumenPerencanaan,...dokumenPenganggaran,...dokumenPendukung].forEach(d=>{
-    if(d.opdId===opd.id) d.opdNama=nama;
-  });
-  saveToLocal(); renderOPD(); populateOpdDropdowns(); renderArsip();
-  showToast(`OPD diperbarui`);
-  _syncOPDListToGAS();
-}
-
-function deleteOPD(i){
-  let opd = opdList[i];
-  let docCount = [...dokumenPerencanaan,...dokumenPenganggaran,...dokumenPendukung].filter(d=>d.opdId===opd.id).length;
-  let warn = docCount>0 ? `\n⚠ OPD ini memiliki ${docCount} dokumen yang terhubung. Dokumen tidak akan terhapus namun tidak bertag OPD.` : '';
-  if(!confirm(`Hapus OPD "${opd.nama}"?${warn}`)) return;
-  opdList.splice(i,1);
-  saveToLocal(); renderOPD(); populateOpdDropdowns(); renderArsip();
-  showToast(`OPD dihapus`);
-  _syncOPDListToGAS();
-}
+// addOPD, editOPD, deleteOPD — digantikan GAS Integration di bawah
+// (versi di bawah menambahkan sync ke Google Sheets)
 
 /* ─────────────────────────────────────────────────────────
    ALUR REVIU
@@ -2462,27 +2019,7 @@ function removeInfografis(){ infografisBase64=""; saveToLocal(); renderAlurUI();
 /* ─────────────────────────────────────────────────────────
    EXPORT SUMMARY
 ───────────────────────────────────────────────────────── */
-function exportSummary(){
-  let cs = checklistStatus[selectedYear]||{};
-  let allItems = Object.values(cs).flat();
-  let pct = getCompletionPct();
-  let lengkap = allItems.filter(i=>i.status==="lengkap").length;
-  let lines = [
-    `RINGKASAN CEKLIST DOKUMEN WAJIB PRA-REVIU — TAHUN ${selectedYear}`,
-    `Tanggal Export: ${new Date().toLocaleDateString('id-ID',{dateStyle:'long'})}`,
-    `Kelengkapan: ${lengkap}/${allItems.length} (${pct}%)`,
-    `Status: ${pct===100?"SIAP DIREVIU":"BELUM SIAP DIREVIU"}`,
-    ``
-  ];
-  for(let [katKey, katCfg] of Object.entries(DOK_KATEGORI_DEFAULT)){
-    let items = cs[katKey]||[];
-    lines.push(`\n── ${katCfg.label} ──`);
-    items.forEach(i=>lines.push(`[${i.status==='lengkap'?'✓':i.status==='belum'?'○':'✗'}] ${i.nama}`));
-  }
-  let blob=new Blob([lines.join('\n')],{type:'text/plain;charset=utf-8'});
-  let a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=`ceklist_dokumen_wajib_${selectedYear}.txt`; a.click();
-  showToast("Ringkasan diekspor");
-}
+// exportSummary — digantikan GAS Integration di bawah
 
 /* ─────────────────────────────────────────────────────────
    YEAR FILTER BUILDER
@@ -2596,7 +2133,446 @@ function syncYearChips(yr){
   let el = document.getElementById("topbar-year"); if(el) el.textContent=yr;
 }
 
-// Expose globals
+/* ═══════════════════════════════════════════════════════════
+   GAS INTEGRATION — Arsip Drive + Rekap Spreadsheet
+   Ganti GAS_URL dengan URL Web App setelah deploy.
+   Set USE_GAS = false untuk mode offline / testing lokal.
+═══════════════════════════════════════════════════════════ */
+const GAS_URL = "https://script.google.com/macros/s/AKfycbyhroankhp_GDfg9dqDiTcUpEVyjYTcYEr2iO2KGofdZEwy_g7FHi52AX076cE4fp6S_w/exec";
+const USE_GAS = true;
+
+/* Pemanggil GAS — support google.script.run (di-serve GAS) & fetch (standalone) */
+function callGAS(funcName, params, onSuccess, onFailure){
+  const ok  = onSuccess || function(){};
+  const err = onFailure || function(e){ console.error("GAS error ["+funcName+"]:", e); };
+  if(!USE_GAS){ ok({success:false, message:"Mode offline"}); return; }
+  try {
+    if(typeof google !== "undefined" && google.script){
+      // HTML di-serve oleh GAS via doGet()
+      google.script.run.withSuccessHandler(ok).withFailureHandler(err)[funcName](params);
+    } else {
+      // HTML standalone — panggil via fetch
+      fetch(GAS_URL, {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body: JSON.stringify({fn: funcName, params})
+      }).then(r=>r.json()).then(ok).catch(err);
+    }
+  } catch(e){ err(e); }
+}
+
+/* ── Kirim log aktivitas ke Sheet (non-blocking, gagal diam) ── */
+function gasLog(aksi, keterangan, tahun, opdNama, dokumen){
+  callGAS("logActivity", {
+    aksi, user:"admin", keterangan,
+    tahun:   tahun   || "",
+    opdNama: opdNama || "",
+    dokumen: dokumen || ""
+  });
+}
+
+/* ── Upload ke Drive + catat rekap Sheet ── */
+function gasUpload(fileBase64, fileName, mimeType, tahun, opdNama, kategori, dokumenNama, onDone){
+  callGAS("uploadFile", {
+    fileBase64, fileName, mimeType,
+    tahun, opdNama, kategori, dokumenNama,
+    uploadedBy:"admin"
+  }, function(r){
+    if(r && r.success){
+      showToast("✅ Drive: " + fileName);
+      if(onDone) onDone(r.fileId, r.fileUrl);
+    } else {
+      showToast("⚠ Upload Drive gagal: " + ((r && r.message) || ""), "error");
+      if(onDone) onDone(null, null);
+    }
+  });
+}
+
+/* ── Rekap status ceklist ke Sheet ── */
+function gasSaveChecklist(tahun, opdId, opdNama, kategori, dokumenNama, status, fileName){
+  callGAS("saveChecklist", {
+    tahun, opdId:opdId||"", opdNama:opdNama||"General",
+    kategori, dokumenNama, status,
+    fileName:fileName||"", updatedBy:"admin"
+  });
+}
+
+/* ── Tandai arsip dihapus di Sheet ── */
+function gasDeleteFile(driveFileId, fileName){
+  if(!driveFileId) return;
+  callGAS("deleteFile", { fileId:driveFileId, uploadedBy:"admin" });
+  gasLog("DELETE", "Hapus file: "+fileName, "", "", fileName);
+}
+
+/* ══════════════════════════════════════════════════════
+   OVERRIDE FUNGSI UTAMA
+══════════════════════════════════════════════════════ */
+
+/* ── LOGIN ── */
+function handleLogin(){
+  let u = document.getElementById("login-username").value.trim();
+  let p = document.getElementById("login-password").value;
+  function _doLogin(){
+    document.getElementById("login-overlay").style.display = "none";
+    document.getElementById("app-container").style.display = "block";
+    loadFromLocal(); initApp();
+    gasLog("LOGIN","Login berhasil","","","");
+    // Ambil data OPD terbaru dari cloud
+    callGAS("getAppData", {}, function(r){
+      if(!r || !r.success) return;
+      if(r.opdList && r.opdList.length > opdList.length){
+        opdList = r.opdList; saveToLocal();
+        populateOpdDropdowns(); renderOPD();
+      }
+      showToast("Cloud: "+r.arsipCount+" arsip · "+r.logCount+" log");
+    });
+  }
+  if(u==="admin" && p==="admin123"){ _doLogin(); return; }
+  callGAS("verifyLogin", {username:u, password:p},
+    function(r){ if(r&&r.success){ _doLogin(); }
+      else { showToast((r&&r.message)||"Login gagal","error");
+             document.getElementById("login-password").value="";
+             document.getElementById("login-password").focus(); }
+    },
+    function(){ _doLogin(); /* fallback offline jika GAS tidak tersedia */ }
+  );
+}
+
+/* ── LOGOUT — sinkron arsip ke cloud sebelum keluar ── */
+function handleLogout(){
+  if(!confirm("Keluar dari aplikasi?")) return;
+  let allArsip = [...dokumenPerencanaan,...dokumenPenganggaran,...dokumenPendukung];
+  callGAS("syncArsipFull", {arsipDocs: allArsip.map(d=>({
+    fileId:d.driveFileId||"", fileName:d.fileName||d.nama,
+    fileUrl:d.driveFileUrl||"", dokumenNama:d.nama,
+    kategori:d.kat||"umum", tahun:d.tahun, opdNama:d.opdNama||"",
+    tglUpload:d.tglUpload||"", fileSize:d.fileSize||0
+  })), updatedBy:"admin"}, function(){
+    let cs  = checklistStatus[selectedYear]||{};
+    let all = Object.values(cs).flat();
+    callGAS("updateDashboard", { stats:{
+      tahun:selectedYear, totalDokumen:all.length,
+      dokumenLengkap:all.filter(i=>i.status==="lengkap").length,
+      pctKelengkapan:getCompletionPct(),
+      totalOPD:opdList.length, totalArsip:allArsip.length
+    }, updatedBy:"admin"});
+  });
+  document.getElementById("app-container").style.display="none";
+  document.getElementById("login-overlay").style.display="flex";
+  document.getElementById("login-password").value="";
+}
+
+/* ── SET STATUS CEKLIST GLOBAL — update lokal + Sheet ── */
+function setStatusManual(kat, nama, status){
+  let cs = checklistStatus[selectedYear]?.[kat]; if(!cs) return;
+  let idx = cs.findIndex(d=>d.nama===nama); if(idx===-1) return;
+  cs[idx].status = status;
+  if(status!=="lengkap" && dokumenFiles[selectedYear]?.[kat]?.[nama]?.tersedia)
+    dokumenFiles[selectedYear][kat][nama] = {tersedia:false,fileName:"",fileData:null,fileSize:0,tglUpload:""};
+  saveToLocal(); renderChecklist(); renderDashboardStats();
+  gasSaveChecklist(selectedYear,"","General",kat,nama,status,
+    dokumenFiles[selectedYear]?.[kat]?.[nama]?.fileName||"");
+}
+
+/* ── SET STATUS OPD — update lokal + Sheet ── */
+function setOPDStatus(opdId, kat, nama, status){
+  ensureOPDStore(selectedYear, opdId);
+  let arr = opdChecklistStatus[selectedYear]?.[opdId]?.[kat]; if(!arr) return;
+  let item = arr.find(d=>d.nama===nama); if(!item) return;
+  item.status = status;
+  saveToLocal(); renderCeklistOPD();
+  let opd = opdList.find(o=>o.id===opdId);
+  gasSaveChecklist(selectedYear, opdId, opd?.nama||opdId, kat, nama, status,
+    opdDokumenFiles[selectedYear]?.[opdId]?.[kat]?.[nama]?.fileName||"");
+}
+
+/* ── UPLOAD DOKUMEN WAJIB GLOBAL — lokal + Drive + Sheet ── */
+function uploadDokumenWajib(kat, namaDokumen){
+  let inp = document.createElement("input"); inp.type="file";
+  inp.onchange = function(e){
+    let file = e.target.files[0]; if(!file) return;
+    let reader = new FileReader();
+    reader.onload = function(ev){
+      let today   = new Date().toISOString().slice(0,10);
+      let arsipId = selectedYear+"_"+kat+"_"+namaDokumen.replace(/\s/g,"_");
+      // Simpan lokal
+      dokumenFiles[selectedYear][kat][namaDokumen] = {
+        tersedia:true, fileName:file.name, fileData:ev.target.result,
+        fileSize:file.size, tglUpload:today, arsipId
+      };
+      let item = checklistStatus[selectedYear][kat].find(d=>d.nama===namaDokumen);
+      if(item){ item.status="lengkap"; item.arsipId=arsipId; }
+      arsipkanDariCeklist({id:arsipId, nama:namaDokumen, fileName:file.name,
+        fileData:ev.target.result, fileSize:file.size, tglUpload:today,
+        kat, opdId:"", opdNama:"(General)"});
+      saveToLocal(); renderChecklist(); renderDashboardStats();
+      showToast(namaDokumen+" berhasil diupload · "+fmtFileSize(file.size));
+      // Arsip ke Drive + rekap Sheet
+      gasUpload(ev.target.result, file.name, file.type||"application/octet-stream",
+        selectedYear, "General", kat, namaDokumen,
+        function(driveId, driveUrl){
+          if(driveId){
+            dokumenFiles[selectedYear][kat][namaDokumen].driveFileId  = driveId;
+            dokumenFiles[selectedYear][kat][namaDokumen].driveFileUrl = driveUrl;
+            // Update arsip lokal juga
+            let arr = [dokumenPerencanaan,dokumenPenganggaran,dokumenPendukung];
+            arr.forEach(a=>{ let d=a.find(x=>x.id===arsipId); if(d){d.driveFileId=driveId;d.driveFileUrl=driveUrl;} });
+            saveToLocal();
+          }
+          gasSaveChecklist(selectedYear,"","General",kat,namaDokumen,"lengkap",file.name);
+        }
+      );
+    };
+    reader.readAsDataURL(file);
+  };
+  inp.click();
+}
+
+/* ── HAPUS DOKUMEN WAJIB GLOBAL ── */
+function deleteDokumenWajib(kat, namaDokumen){
+  if(confirm("Hapus file "+namaDokumen+"?")){
+    let stored  = dokumenFiles[selectedYear]?.[kat]?.[namaDokumen];
+    let arsipId = stored?.arsipId || selectedYear+"_"+kat+"_"+namaDokumen.replace(/\s/g,"_");
+    gasDeleteFile(stored?.driveFileId, stored?.fileName||namaDokumen);
+    dokumenFiles[selectedYear][kat][namaDokumen] = {tersedia:false,fileName:"",fileData:null,fileSize:0,tglUpload:""};
+    let item = checklistStatus[selectedYear][kat].find(d=>d.nama===namaDokumen);
+    if(item) item.status="belum";
+    hapusArsipDariCeklist(arsipId);
+    saveToLocal(); renderChecklist(); renderDashboardStats();
+    gasSaveChecklist(selectedYear,"","General",kat,namaDokumen,"belum","");
+    showToast(namaDokumen+" dihapus");
+  }
+}
+
+/* ── VIEW DOKUMEN WAJIB — lokal dulu, fallback Drive ── */
+function viewDokumenWajib(kat, nama){
+  let d = dokumenFiles[selectedYear]?.[kat]?.[nama];
+  if(d?.fileData){
+    openPreviewModal(d.fileData, d.fileName, d.fileSize);
+  } else if(d?.driveFileUrl){
+    window.open(d.driveFileUrl.replace("/view","?usp=sharing"), "_blank");
+  } else {
+    openPreviewModal(null, d?.fileName||nama, 0);
+  }
+}
+
+/* ── DOWNLOAD DOKUMEN WAJIB ── */
+function downloadDokumenWajib(kat, nama){
+  let d = dokumenFiles[selectedYear]?.[kat]?.[nama];
+  if(d?.fileData){ let a=document.createElement('a');a.href=d.fileData;a.download=d.fileName;a.click();showToast("Mengunduh "+nama); }
+  else if(d?.driveFileUrl){ window.open("https://drive.google.com/uc?export=download&id="+d.driveFileId,"_blank"); }
+  else showToast("File belum tersedia","error");
+}
+
+/* ── UPLOAD DOKUMEN OPD — lokal + Drive + Sheet ── */
+function uploadOPDDoc(opdId, kat, namaDokumen){
+  let inp = document.createElement("input"); inp.type="file";
+  inp.onchange = function(e){
+    let file = e.target.files[0]; if(!file) return;
+    let reader = new FileReader();
+    reader.onload = function(ev){
+      let today   = new Date().toISOString().slice(0,10);
+      let arsipId = selectedYear+"_"+opdId+"_"+kat+"_"+namaDokumen.replace(/\s/g,"_");
+      ensureOPDStore(selectedYear, opdId);
+      if(!opdDokumenFiles[selectedYear][opdId][kat]) opdDokumenFiles[selectedYear][opdId][kat]={};
+      opdDokumenFiles[selectedYear][opdId][kat][namaDokumen] = {
+        tersedia:true, fileName:file.name, fileData:ev.target.result,
+        fileSize:file.size, tglUpload:today, arsipId
+      };
+      let arr = opdChecklistStatus[selectedYear][opdId][kat];
+      if(arr){ let it=arr.find(d=>d.nama===namaDokumen); if(it){it.status="lengkap";it.arsipId=arsipId;} }
+      let opd = opdList.find(o=>o.id===opdId);
+      arsipkanDariCeklist({id:arsipId, nama:namaDokumen, fileName:file.name,
+        fileData:ev.target.result, fileSize:file.size, tglUpload:today,
+        kat, opdId, opdNama:opd?.nama||opdId});
+      saveToLocal(); renderCeklistOPD();
+      showToast(namaDokumen+" diupload ("+fmtFileSize(file.size)+")");
+      gasUpload(ev.target.result, file.name, file.type||"application/octet-stream",
+        selectedYear, opd?.nama||opdId, kat, namaDokumen,
+        function(driveId, driveUrl){
+          if(driveId){
+            opdDokumenFiles[selectedYear][opdId][kat][namaDokumen].driveFileId  = driveId;
+            opdDokumenFiles[selectedYear][opdId][kat][namaDokumen].driveFileUrl = driveUrl;
+            let arr2=[dokumenPerencanaan,dokumenPenganggaran,dokumenPendukung];
+            arr2.forEach(a=>{ let d=a.find(x=>x.id===arsipId); if(d){d.driveFileId=driveId;d.driveFileUrl=driveUrl;} });
+            saveToLocal();
+          }
+          gasSaveChecklist(selectedYear,opdId,opd?.nama||opdId,kat,namaDokumen,"lengkap",file.name);
+        }
+      );
+    };
+    reader.readAsDataURL(file);
+  };
+  inp.click();
+}
+
+/* ── VIEW OPD DOC — lokal dulu, fallback Drive ── */
+function viewOPDDoc(opdId, kat, nama){
+  let d = opdDokumenFiles[selectedYear]?.[opdId]?.[kat]?.[nama];
+  if(d?.fileData){ openPreviewModal(d.fileData, d.fileName, d.fileSize); }
+  else if(d?.driveFileUrl){ window.open(d.driveFileUrl.replace("/view","?usp=sharing"),"_blank"); }
+  else { openPreviewModal(null, d?.fileName||nama, 0); }
+}
+
+/* ── DOWNLOAD OPD DOC ── */
+function downloadOPDDoc(opdId, kat, nama){
+  let d = opdDokumenFiles[selectedYear]?.[opdId]?.[kat]?.[nama];
+  if(d?.fileData){ let a=document.createElement('a');a.href=d.fileData;a.download=d.fileName;a.click(); }
+  else if(d?.driveFileUrl){ window.open("https://drive.google.com/uc?export=download&id="+d.driveFileId,"_blank"); }
+  else showToast("File belum tersedia","error");
+}
+
+/* ── HAPUS OPD DOC ── */
+function deleteOPDDoc(opdId, kat, nama){
+  if(confirm("Hapus file "+nama+"?")){
+    ensureOPDStore(selectedYear, opdId);
+    let stored  = opdDokumenFiles[selectedYear]?.[opdId]?.[kat]?.[nama];
+    let arsipId = stored?.arsipId || selectedYear+"_"+opdId+"_"+kat+"_"+nama.replace(/\s/g,"_");
+    gasDeleteFile(stored?.driveFileId, stored?.fileName||nama);
+    if(opdDokumenFiles[selectedYear][opdId][kat])
+      opdDokumenFiles[selectedYear][opdId][kat][nama]={tersedia:false,fileName:"",fileData:null,fileSize:0,tglUpload:""};
+    let arr=opdChecklistStatus[selectedYear][opdId][kat];
+    if(arr){ let it=arr.find(d=>d.nama===nama); if(it) it.status="belum"; }
+    hapusArsipDariCeklist(arsipId);
+    saveToLocal(); renderCeklistOPD();
+    let opd=opdList.find(o=>o.id===opdId);
+    gasSaveChecklist(selectedYear,opdId,opd?.nama||opdId,kat,nama,"belum","");
+    showToast(nama+" dihapus");
+  }
+}
+
+/* ── UPLOAD ARSIP MANUAL — lokal + Drive ── */
+function uploadDocument(){
+  let file  = document.getElementById("upload-file-input").files[0];
+  let type  = document.getElementById("doc-type-select").value;
+  let tahun = document.getElementById("doc-year-select").value;
+  let opdId = document.getElementById("doc-opd-select").value;
+  if(!file) { showToast("Pilih file terlebih dahulu","error"); return; }
+  if(!opdId){ showToast("Pilih OPD terlebih dahulu","error"); return; }
+  let opd = opdList.find(o=>o.id===opdId);
+  let reader = new FileReader();
+  reader.onload = function(e){
+    let doc = {id:"doc_"+Date.now(), nama:file.name, tahun, opdId,
+      opdNama:opd?.nama||"", fileName:file.name, fileData:e.target.result,
+      tglUpload:new Date().toISOString().slice(0,10), fileSize:file.size};
+    if(type==="perencanaan")      dokumenPerencanaan.push(doc);
+    else if(type==="penganggaran") dokumenPenganggaran.push(doc);
+    else                           dokumenPendukung.push(doc);
+    saveToLocal(); renderArsip(); renderDashboardStats();
+    showToast("Upload "+file.name+" berhasil ("+( opd?.singkatan||opd?.nama)+") · "+tahun);
+    document.getElementById("upload-file-input").value="";
+    gasUpload(e.target.result, file.name, file.type||"application/octet-stream",
+      tahun, opd?.nama||opdId, type, file.name,
+      function(driveId, driveUrl){
+        if(driveId){ doc.driveFileId=driveId; doc.driveFileUrl=driveUrl; saveToLocal(); }
+      }
+    );
+  };
+  reader.readAsDataURL(file);
+}
+
+/* ── VIEW ARSIP DOC — lokal dulu, fallback Drive ── */
+function viewArsipDoc(id){
+  let d = [...dokumenPerencanaan,...dokumenPenganggaran,...dokumenPendukung].find(d=>d.id===id);
+  if(!d) return;
+  if(d.fileData){ openPreviewModal(d.fileData, d.fileName||d.nama, d.fileSize||0); }
+  else if(d.driveFileUrl){ window.open(d.driveFileUrl.replace("/view","?usp=sharing"),"_blank"); }
+  else { openPreviewModal(null, d.fileName||d.nama, 0); }
+}
+
+/* ── DOWNLOAD ARSIP DOC ── */
+function downloadArsipDoc(id){
+  let d = [...dokumenPerencanaan,...dokumenPenganggaran,...dokumenPendukung].find(d=>d.id===id);
+  if(!d) return;
+  if(d.fileData){ let a=document.createElement('a');a.href=d.fileData;a.download=d.fileName;a.click();showToast("Download dimulai"); }
+  else if(d.driveFileUrl){ window.open("https://drive.google.com/uc?export=download&id="+d.driveFileId,"_blank"); }
+  else showToast("File belum tersedia","error");
+}
+
+/* ── HAPUS ARSIP DOC ── */
+function deleteArsipDoc(id, fromCeklist=false){
+  let msg = fromCeklist ? "Hapus dari arsip? File di ceklist tidak akan terhapus." : "Hapus dokumen ini?";
+  if(confirm(msg)){
+    let all = [...dokumenPerencanaan,...dokumenPenganggaran,...dokumenPendukung];
+    let d   = all.find(x=>x.id===id);
+    if(d) gasDeleteFile(d.driveFileId, d.fileName||d.nama);
+    [dokumenPerencanaan,dokumenPenganggaran,dokumenPendukung].forEach(arr=>{
+      let i=arr.findIndex(x=>x.id===id); if(i!==-1) arr.splice(i,1);
+    });
+    saveToLocal(); renderArsip(); showToast("Dokumen dihapus dari arsip");
+  }
+}
+
+/* ── TAMBAH OPD — simpan lokal + sync Sheet ── */
+function addOPD(){
+  let nama = document.getElementById("new-opd-nama").value.trim();
+  let sing = document.getElementById("new-opd-singkatan").value.trim();
+  if(!nama){ showToast("Nama OPD wajib diisi","error"); return; }
+  let id = "opd_"+Date.now();
+  opdList.push({id, nama, singkatan:sing});
+  document.getElementById("new-opd-nama").value="";
+  document.getElementById("new-opd-singkatan").value="";
+  saveToLocal(); renderOPD(); populateOpdDropdowns();
+  showToast("OPD "+nama+" ditambahkan");
+  callGAS("saveOPDList", {opdList, updatedBy:"admin"},
+    function(r){ if(r&&r.success) showToast("OPD tersinkronisasi ("+r.count+" OPD)"); }
+  );
+}
+
+/* ── EDIT OPD ── */
+function editOPD(idx){
+  let o=opdList[idx]; if(!o) return;
+  let newNama=prompt("Nama OPD:",o.nama); if(!newNama) return;
+  let newSing=prompt("Singkatan:",o.singkatan||"");
+  opdList[idx].nama=newNama.trim(); opdList[idx].singkatan=(newSing||"").trim();
+  saveToLocal(); renderOPD(); populateOpdDropdowns();
+  showToast("OPD diperbarui");
+  callGAS("saveOPDList", {opdList, updatedBy:"admin"});
+}
+
+/* ── HAPUS OPD ── */
+function deleteOPD(idx){
+  if(!confirm("Hapus OPD "+opdList[idx]?.nama+"?")) return;
+  opdList.splice(idx,1);
+  saveToLocal(); renderOPD(); populateOpdDropdowns();
+  showToast("OPD dihapus");
+  callGAS("saveOPDList", {opdList, updatedBy:"admin"});
+}
+
+/* ── EXPORT SUMMARY — cloud dulu, fallback lokal ── */
+function exportSummary(){
+  callGAS("exportRekapCSV", {tahun: selectedYear}, function(result){
+    if(result && result.success && result.csv){
+      let blob = new Blob([result.csv], {type:"text/csv;charset=utf-8;"});
+      let a = document.createElement("a"); a.href=URL.createObjectURL(blob);
+      a.download="rekap_ceklist_"+selectedYear+".csv"; a.click();
+      showToast("✅ Rekap CSV dari Cloud berhasil diunduh");
+      return;
+    }
+    // Fallback ekspor lokal
+    let cs=checklistStatus[selectedYear]||{};
+    let allItems=Object.values(cs).flat();
+    let pct=getCompletionPct();
+    let lengkap=allItems.filter(i=>i.status==="lengkap").length;
+    let lines=[
+      "RINGKASAN CEKLIST DOKUMEN WAJIB PRA-REVIU — TAHUN "+selectedYear,
+      "Tanggal Export: "+new Date().toLocaleDateString('id-ID',{dateStyle:'long'}),
+      "Kelengkapan: "+lengkap+"/"+allItems.length+" ("+pct+"%)",
+      "Status: "+(pct===100?"SIAP DIREVIU":"BELUM SIAP DIREVIU"), ""
+    ];
+    for(let [katKey,katCfg] of Object.entries(DOK_KATEGORI_DEFAULT)){
+      let items=cs[katKey]||[];
+      lines.push("\n── "+katCfg.label+" ──");
+      items.forEach(i=>lines.push("["+(i.status==='lengkap'?'✓':i.status==='belum'?'○':'✗')+"] "+i.nama));
+    }
+    let blob=new Blob([lines.join('\n')],{type:'text/plain;charset=utf-8'});
+    let a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+    a.download="ceklist_dokumen_wajib_"+selectedYear+".txt"; a.click();
+    showToast("Ringkasan diekspor (lokal)");
+  });
+}
+
+// ── Expose globals ────────────────────────────────────────────
 Object.assign(window,{
   handleLogin, handleLogout, setStatusManual,
   uploadDokumenWajib, deleteDokumenWajib, viewDokumenWajib, downloadDokumenWajib,
@@ -2604,7 +2580,6 @@ Object.assign(window,{
   viewRegulasi, downloadRegulasi, deleteRegulasi,
   removeInfografis, exportSummary, openSidebar, closeSidebar,
   addOPD, editOPD, deleteOPD,
-  // New features
   setCeklistMode, renderCeklistOPD, populateCeklistOPDDropdown,
   setOPDStatus, uploadOPDDoc, viewOPDDoc, downloadOPDDoc, deleteOPDDoc,
   renderManageDocsForOPD, addCustomDocForOPD, removeCustomDoc, saveOPDDocs, resetOPDDocsToDefault,
