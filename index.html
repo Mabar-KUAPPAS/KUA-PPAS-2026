@@ -2230,7 +2230,7 @@ function syncYearChips(yr){
    - callGAS punya retry sederhana (2x ulang) untuk redam kegagalan
      jaringan sesaat (mis. saat sinyal lemah).
 ═══════════════════════════════════════════════════════════ */
-const GAS_URL = "https://script.google.com/macros/s/AKfycbyhroankhp_GDfg9dqDiTcUpEVyjYTcYEr2iO2KGofdZEwy_g7FHi52AX076cE4fp6S_w/exec";
+const GAS_URL = "https://script.google.com/macros/s/AKfycbxW947gz0kFCstnfYCQg7AuM1PVJClSfidimPvJsUZCP-tvHKXCurtNlS-e_ly4ReCP8Q/exec";
 const USE_GAS = true;
 
 // Diatas batas ini, file dikirim per-bagian (chunked) bukan sekali kirim.
@@ -2375,6 +2375,110 @@ function gasDeleteFile(driveFileId, fileName){
    OVERRIDE FUNGSI UTAMA
 ══════════════════════════════════════════════════════ */
 
+/* ── TERAPKAN STATE DARI CLOUD (Sheet) KE STRUKTUR LOKAL ──
+   Ini jawaban untuk "kembali kosong saat refresh / login di
+   perangkat lain": data sebenarnya AMAN di Spreadsheet+Drive,
+   tapi sebelumnya tidak pernah ditarik balik untuk mengisi
+   checklistStatus/dokumenFiles/opdDokumenFiles/array arsip —
+   yang dipakai untuk render UI selalu berasal dari localStorage,
+   yang tentu kosong di perangkat/browser yang berbeda.
+
+   Fungsi ini menimpa status "belum/lengkap" dan info file pada
+   struktur lokal berdasarkan baris REKAP_CEKLIST & REKAP_ARSIP
+   yang sungguhan ada di Spreadsheet. fileData tidak diisi di sini
+   (karena tidak disimpan di Sheet) — preview untuk dokumen yang
+   direkonstruksi dari cloud akan otomatis pakai embed Google Drive
+   (lihat openPreviewModal & driveFileId yang disuplai di bawah). */
+function applyCloudState(state){
+  if(!state || !state.success) return;
+
+  // ── 1) OPD list ──
+  if(Array.isArray(state.opdList) && state.opdList.length){
+    opdList = state.opdList;
+  }
+
+  // ── 2) Checklist (global "General" + per-OPD) ──
+  (state.checklist||[]).forEach(function(row){
+    let y = row.tahun;
+    if(!checklistStatus[y]) checklistStatus[y] = {};
+    let isGeneral = !row.opdId; // baris ceklist global disimpan dengan opdId kosong
+
+    if(isGeneral){
+      if(!checklistStatus[y][row.kategori]) checklistStatus[y][row.kategori] = [];
+      let item = checklistStatus[y][row.kategori].find(d=>d.nama===row.dokumenNama);
+      if(!item){
+        item = { nama: row.dokumenNama, status: row.status||"belum" };
+        checklistStatus[y][row.kategori].push(item);
+      } else {
+        item.status = row.status||"belum";
+      }
+      if(row.status==="lengkap" && row.fileName){
+        if(!dokumenFiles[y]) dokumenFiles[y] = {};
+        if(!dokumenFiles[y][row.kategori]) dokumenFiles[y][row.kategori] = {};
+        let existing = dokumenFiles[y][row.kategori][row.dokumenNama] || {};
+        dokumenFiles[y][row.kategori][row.dokumenNama] = Object.assign({
+          tersedia:true, fileData:null, fileSize:0, tglUpload:row.tglUpdate
+        }, existing, { tersedia:true, fileName:row.fileName });
+      }
+    } else {
+      ensureOPDStore(y, row.opdId);
+      let arr = opdChecklistStatus[y]?.[row.opdId]?.[row.kategori];
+      if(arr){
+        let item = arr.find(d=>d.nama===row.dokumenNama);
+        if(item) item.status = row.status||"belum";
+      }
+      if(row.status==="lengkap" && row.fileName){
+        if(!opdDokumenFiles[y]) opdDokumenFiles[y]={};
+        if(!opdDokumenFiles[y][row.opdId]) opdDokumenFiles[y][row.opdId]={};
+        if(!opdDokumenFiles[y][row.opdId][row.kategori]) opdDokumenFiles[y][row.opdId][row.kategori]={};
+        let existing = opdDokumenFiles[y][row.opdId][row.kategori][row.dokumenNama] || {};
+        opdDokumenFiles[y][row.opdId][row.kategori][row.dokumenNama] = Object.assign({
+          tersedia:true, fileData:null, fileSize:0, tglUpload:row.tglUpdate
+        }, existing, { tersedia:true, fileName:row.fileName });
+      }
+    }
+  });
+
+  // ── 3) Rekap Arsip (sumber tampilan tab Arsip + driveFileId untuk preview) ──
+  if(Array.isArray(state.arsip)){
+    // Bangun ulang 3 array arsip dari Sheet. Dokumen yang fileData-nya
+    // ada di memori sesi berjalan (baru saja diupload) tidak akan
+    // tertimpa, karena di-merge berdasarkan fileId.
+    let allOld = [...dokumenPerencanaan, ...dokumenPenganggaran, ...dokumenPendukung];
+    let byFileId = {};
+    allOld.forEach(d=>{ if(d.driveFileId) byFileId[d.driveFileId] = d; });
+
+    let newPerencanaan = [], newPenganggaran = [], newPendukung = [];
+    state.arsip.forEach(function(a){
+      let type = (a.kategori==="general"||a.kategori==="perencanaan") ? "perencanaan"
+                : (a.kategori==="penganggaran") ? "penganggaran" : "pendukung";
+      let existing = byFileId[a.fileId];
+      let doc = {
+        id: existing?.id || ("cloud_"+a.fileId),
+        nama: a.dokumenNama || a.fileName,
+        fileName: a.fileName,
+        fileData: existing?.fileData || null, // hanya ada jika file baru diupload sesi ini
+        fileSize: a.fileSize,
+        tglUpload: a.tglUpload,
+        tahun: a.tahun, type,
+        opdId: existing?.opdId || "",
+        opdNama: a.opdNama,
+        driveFileId: a.fileId,
+        driveFileUrl: a.fileUrl,
+        sumber: existing?.sumber || "cloud"
+      };
+      if(type==="perencanaan") newPerencanaan.push(doc);
+      else if(type==="penganggaran") newPenganggaran.push(doc);
+      else newPendukung.push(doc);
+    });
+    dokumenPerencanaan  = newPerencanaan;
+    dokumenPenganggaran = newPenganggaran;
+    dokumenPendukung    = newPendukung;
+  }
+
+  saveToLocal();
+}
+
 /* ── LOGIN ── */
 function handleLogin(){
   let u = document.getElementById("login-username").value.trim();
@@ -2384,14 +2488,22 @@ function handleLogin(){
     document.getElementById("app-container").style.display = "block";
     loadFromLocal(); initApp();
     gasLog("LOGIN","Login berhasil","","","");
-    // Ambil data OPD terbaru dari cloud
-    callGAS("getAppData", {}, function(r){
-      if(!r || !r.success) return;
-      if(r.opdList && r.opdList.length > opdList.length){
-        opdList = r.opdList; saveToLocal();
-        populateOpdDropdowns(); renderOPD();
+    // Tarik data SUNGGUHAN dari cloud (Spreadsheet) sebagai sumber
+    // kebenaran. Ini berlaku di perangkat manapun, bukan cuma yang
+    // localStorage-nya kebetulan masih punya data.
+    showToast("Memuat data dari cloud…");
+    callGAS("getFullState", {}, function(r){
+      if(!r || !r.success){
+        showToast("Gagal memuat data cloud, menampilkan data lokal saja","error");
+        return;
       }
-      showToast("Cloud: "+r.arsipCount+" arsip · "+r.logCount+" log");
+      applyCloudState(r);
+      populateOpdDropdowns(); renderOPD();
+      renderChecklist(); renderDashboardStats(); renderArsip();
+      if(ceklistMode==="opd") renderCeklistOPD();
+      showToast("Cloud: "+r.arsip.length+" arsip · "+r.checklist.length+" item ceklist termuat");
+    }, function(e){
+      showToast("Tidak bisa terhubung ke cloud, menampilkan data lokal saja","error");
     });
   }
   if(u==="admin" && p==="admin123"){ _doLogin(); return; }
