@@ -1180,15 +1180,85 @@ let tahapanReviu = [
 
 /* ─────────────────────────────────────────────────────────
    LOCAL STORAGE
+
+   FIX PENTING (akar masalah "file besar tidak terupload/tidak bisa
+   di-preview/tidak terekap"):
+   localStorage punya kuota kecil (umumnya 5–10MB PER ORIGIN, bukan
+   per file). Jika base64 dokumen besar (foto scan, PDF tebal) ikut
+   disimpan di sini, localStorage.setItem() akan melempar
+   QuotaExceededError —  saveToLocal() lalu gagal TOTAL (bukan cuma
+   field itu saja yang gagal, tapi seluruh objek gagal tersimpan).
+   Akibatnya checklist/rekap arsip yang baru diupdate ikut tidak
+   tersimpan, dan saat reload, status "lengkap" + link Drive yang
+   baru saja didapat dari uploadFile() ikut hilang.
+
+   SOLUSI: base64 file (`fileData`) hanya disimpan di localStorage
+   jika ukurannya di bawah LOCAL_FILEDATA_LIMIT. Untuk file besar,
+   `fileData` di-strip sebelum disimpan ke localStorage (tapi tetap
+   ada di variabel in-memory selama sesi berjalan, sehingga preview
+   masih bisa langsung tanpa reload). Setelah reload browser, file
+   besar yang sudah berhasil ke Drive akan di-preview lewat embed
+   Google Drive (pakai driveFileId), bukan lewat fileData lokal.
 ───────────────────────────────────────────────────────── */
+const LOCAL_FILEDATA_LIMIT = 1500000; // ~1.5MB base64 (~1.1MB file asli)
+
+// Hilangkan fileData yang terlalu besar dari sebuah struktur
+// {kategori: {namaDokumen: {fileData, fileSize, ...}}} TANPA mengubah
+// objek aslinya (supaya in-memory state / preview sesi berjalan tetap utuh).
+function _stripBigFileData(store){
+  if(!store) return store;
+  let clone = JSON.parse(JSON.stringify(store, (key, value)=>{
+    if(key === "fileData" && typeof value === "string" && value.length > LOCAL_FILEDATA_LIMIT){
+      return undefined; // dihapus dari hasil clone, bukan dari objek asli
+    }
+    return value;
+  }));
+  return clone;
+}
+
 function saveToLocal(){
   try{
+    // Strip fileData besar HANYA pada salinan yang disimpan ke
+    // localStorage. Variabel asli (dokumenFiles, opdDokumenFiles, dll)
+    // tidak disentuh, sehingga preview di sesi yang sedang berjalan
+    // tetap bisa langsung menampilkan file tanpa perlu ambil ulang
+    // dari Drive.
+    let safeDokumenFiles    = _stripBigFileData(dokumenFiles);
+    let safeOpdDokumenFiles = _stripBigFileData(opdDokumenFiles);
+    let safePerencanaan     = _stripBigFileData(dokumenPerencanaan);
+    let safePenganggaran    = _stripBigFileData(dokumenPenganggaran);
+    let safePendukung       = _stripBigFileData(dokumenPendukung);
+
     localStorage.setItem("mabar_v9", JSON.stringify({
-      dokumenFiles, checklistStatus, opdDokumenFiles, opdChecklistStatus,
-      opdDocConfig, dokumenPerencanaan, dokumenPenganggaran,
-      dokumenPendukung, regulasiList, infografisBase64, tahapanReviu, opdList
+      dokumenFiles: safeDokumenFiles, checklistStatus,
+      opdDokumenFiles: safeOpdDokumenFiles, opdChecklistStatus,
+      opdDocConfig, dokumenPerencanaan: safePerencanaan,
+      dokumenPenganggaran: safePenganggaran,
+      dokumenPendukung: safePendukung, regulasiList,
+      infografisBase64, tahapanReviu, opdList
     }));
-  }catch(e){ showToast("Penyimpanan penuh, data tidak tersimpan","error"); }
+  }catch(e){
+    // Jika MASIH gagal (mis. terlalu banyak file kecil yang menumpuk),
+    // coba sekali lagi tanpa fileData sama sekali sebagai fallback
+    // darurat, supaya checklist/rekap/metadata tidak ikut hilang.
+    try{
+      let bare = (store)=>{
+        let clone = JSON.parse(JSON.stringify(store, (key,value)=> key==="fileData" ? undefined : value));
+        return clone;
+      };
+      localStorage.setItem("mabar_v9", JSON.stringify({
+        dokumenFiles: bare(dokumenFiles), checklistStatus,
+        opdDokumenFiles: bare(opdDokumenFiles), opdChecklistStatus,
+        opdDocConfig, dokumenPerencanaan: bare(dokumenPerencanaan),
+        dokumenPenganggaran: bare(dokumenPenganggaran),
+        dokumenPendukung: bare(dokumenPendukung), regulasiList,
+        infografisBase64:"", tahapanReviu, opdList
+      }));
+      showToast("Beberapa file besar hanya disimpan di Drive, tidak di penyimpanan lokal browser","error");
+    }catch(e2){
+      showToast("Penyimpanan penuh, data tidak tersimpan","error");
+    }
+  }
 }
 function loadFromLocal(){
   try{
@@ -1209,6 +1279,7 @@ function loadFromLocal(){
     if(p.opdList)             opdList             = p.opdList;
   }catch(e){}
 }
+
 
 /* ─────────────────────────────────────────────────────────
    HELPERS
@@ -1274,7 +1345,7 @@ function closeSidebar(){
    PREVIEW MODAL
 ───────────────────────────────────────────────────────── */
 let _previewDownloadFn = null;
-function openPreviewModal(fileData, fileName, fileSize){
+function openPreviewModal(fileData, fileName, fileSize, driveFileId){
   let modal = document.getElementById("preview-modal");
   document.getElementById("preview-filename").textContent = fileName||"File";
   let sizeStr = fmtFileSize(fileSize);
@@ -1288,7 +1359,12 @@ function openPreviewModal(fileData, fileName, fileSize){
 
   // Body content
   let body = document.getElementById("preview-body");
-  if(!fileData){
+  if(!fileData && driveFileId){
+    // File besar yang fileData-nya tidak disimpan di localStorage
+    // (lihat catatan di saveToLocal) — preview lewat embed Drive,
+    // karena file tersebut tetap tersimpan utuh di Google Drive.
+    body.innerHTML = `<iframe src="https://drive.google.com/file/d/${driveFileId}/preview" title="${fileName}" allow="autoplay"></iframe>`;
+  } else if(!fileData){
     body.innerHTML = `<div class="preview-no-support"><i class="ti ti-cloud-off"></i><p>File ini belum diunggah secara fisik (contoh data).<br>Upload file nyata untuk melihat preview.</p></div>`;
   } else if(['jpg','jpeg','png','gif','webp'].includes(ext)){
     body.innerHTML = `<img src="${fileData}" alt="${fileName}">`;
@@ -1303,6 +1379,10 @@ function openPreviewModal(fileData, fileName, fileSize){
   if(fileData){
     dlBtn.style.display="inline-flex";
     _previewDownloadFn = ()=>{ let a=document.createElement('a');a.href=fileData;a.download=fileName;a.click(); };
+    dlBtn.onclick = _previewDownloadFn;
+  } else if(driveFileId){
+    dlBtn.style.display="inline-flex";
+    _previewDownloadFn = ()=>{ window.open("https://drive.google.com/uc?export=download&id="+driveFileId, "_blank"); };
     dlBtn.onclick = _previewDownloadFn;
   } else {
     dlBtn.style.display="none";
@@ -2137,26 +2217,69 @@ function syncYearChips(yr){
    GAS INTEGRATION — Arsip Drive + Rekap Spreadsheet
    Ganti GAS_URL dengan URL Web App setelah deploy.
    Set USE_GAS = false untuk mode offline / testing lokal.
+
+   FIX PENTING:
+   - fetch sekarang memakai Content-Type: text/plain (BUKAN
+     application/json). Ini menghindari CORS preflight (OPTIONS)
+     yang gagal di GAS Web App dan sebelumnya muncul seperti
+     "redirect ke login Google". Body tetap berisi JSON string,
+     hanya header Content-Type-nya yang diubah.
+   - Upload otomatis "chunked" untuk file > CHUNK_SIZE_BYTES agar
+     tidak melebihi limit payload GAS dan tidak macet di koneksi
+     lambat. File kecil tetap lewat jalur uploadFile biasa (1x kirim).
+   - callGAS punya retry sederhana (2x ulang) untuk redam kegagalan
+     jaringan sesaat (mis. saat sinyal lemah).
 ═══════════════════════════════════════════════════════════ */
 const GAS_URL = "https://script.google.com/macros/s/AKfycbyhroankhp_GDfg9dqDiTcUpEVyjYTcYEr2iO2KGofdZEwy_g7FHi52AX076cE4fp6S_w/exec";
 const USE_GAS = true;
 
+// Diatas batas ini, file dikirim per-bagian (chunked) bukan sekali kirim.
+// 800KB base64 ≈ 600KB file asli — aman jauh di bawah limit GAS.
+const CHUNK_SIZE_BYTES = 800000;
+const CHUNK_MAX_RETRY  = 2;
+
 /* Pemanggil GAS — support google.script.run (di-serve GAS) & fetch (standalone) */
-function callGAS(funcName, params, onSuccess, onFailure){
+function callGAS(funcName, params, onSuccess, onFailure, _retryCount){
   const ok  = onSuccess || function(){};
   const err = onFailure || function(e){ console.error("GAS error ["+funcName+"]:", e); };
   if(!USE_GAS){ ok({success:false, message:"Mode offline"}); return; }
+  const retryCount = _retryCount || 0;
   try {
     if(typeof google !== "undefined" && google.script){
       // HTML di-serve oleh GAS via doGet()
       google.script.run.withSuccessHandler(ok).withFailureHandler(err)[funcName](params);
     } else {
-      // HTML standalone — panggil via fetch
+      // HTML standalone — panggil via fetch.
+      // PENTING: text/plain menghindari CORS preflight (OPTIONS) yang
+      // tidak ditangani GAS Web App dengan baik.
       fetch(GAS_URL, {
         method:"POST",
-        headers:{"Content-Type":"application/json"},
+        redirect:"follow",
+        headers:{"Content-Type":"text/plain;charset=utf-8"},
         body: JSON.stringify({fn: funcName, params})
-      }).then(r=>r.json()).then(ok).catch(err);
+      })
+      .then(r=>{
+        if(!r.ok) throw new Error("HTTP "+r.status);
+        return r.text();
+      })
+      .then(txt=>{
+        // Respon GAS seharusnya JSON murni. Jika ternyata HTML
+        // (misalnya halaman error/login Google), ini akan ketahuan
+        // di sini dengan pesan yang jelas, bukan diam-diam gagal.
+        let data;
+        try { data = JSON.parse(txt); }
+        catch(parseErr){
+          throw new Error("Respon server bukan JSON (mungkin URL GAS belum di-deploy ulang, atau bukan diakhiri /exec). Awal respon: " + txt.slice(0,120));
+        }
+        ok(data);
+      })
+      .catch(e=>{
+        if(retryCount < CHUNK_MAX_RETRY){
+          setTimeout(()=>callGAS(funcName, params, onSuccess, onFailure, retryCount+1), 800*(retryCount+1));
+        } else {
+          err(e);
+        }
+      });
     }
   } catch(e){ err(e); }
 }
@@ -2171,21 +2294,65 @@ function gasLog(aksi, keterangan, tahun, opdNama, dokumen){
   });
 }
 
-/* ── Upload ke Drive + catat rekap Sheet ── */
-function gasUpload(fileBase64, fileName, mimeType, tahun, opdNama, kategori, dokumenNama, onDone){
-  callGAS("uploadFile", {
-    fileBase64, fileName, mimeType,
-    tahun, opdNama, kategori, dokumenNama,
-    uploadedBy:"admin"
-  }, function(r){
-    if(r && r.success){
-      showToast("✅ Drive: " + fileName);
-      if(onDone) onDone(r.fileId, r.fileUrl);
-    } else {
-      showToast("⚠ Upload Drive gagal: " + ((r && r.message) || ""), "error");
+/* ── Upload ke Drive + catat rekap Sheet ──
+   Otomatis pilih jalur kecil (1x kirim) atau besar (chunked)
+   berdasarkan ukuran base64. onProgress opsional: function(pct). */
+function gasUpload(fileBase64, fileName, mimeType, tahun, opdNama, kategori, dokumenNama, onDone, onProgress){
+  const meta = { tahun, opdNama, kategori, dokumenNama, uploadedBy:"admin" };
+
+  if(fileBase64.length <= CHUNK_SIZE_BYTES){
+    // File kecil — kirim sekali seperti sebelumnya
+    callGAS("uploadFile", Object.assign({fileBase64, fileName, mimeType}, meta), function(r){
+      if(r && r.success){
+        showToast("✅ Drive: " + fileName);
+        if(onDone) onDone(r.fileId, r.fileUrl);
+      } else {
+        showToast("⚠ Upload Drive gagal: " + ((r && r.message) || ""), "error");
+        if(onDone) onDone(null, null);
+      }
+    }, function(e){
+      showToast("⚠ Upload Drive gagal: " + (e && e.message || e), "error");
       if(onDone) onDone(null, null);
+    });
+    return;
+  }
+
+  // File besar — kirim bertahap (chunked)
+  const uploadId   = "u"+Date.now()+"_"+Math.random().toString(36).slice(2,8);
+  const totalChunks = Math.ceil(fileBase64.length / CHUNK_SIZE_BYTES);
+
+  function sendChunk(i){
+    if(i >= totalChunks){
+      // Semua chunk terkirim → minta server gabung & simpan ke Drive
+      callGAS("uploadFileFinish", Object.assign({uploadId, fileName, mimeType, totalChunks}, meta), function(r){
+        if(r && r.success){
+          showToast("✅ Drive: " + fileName);
+          if(onDone) onDone(r.fileId, r.fileUrl);
+        } else {
+          showToast("⚠ Upload Drive gagal: " + ((r && r.message) || ""), "error");
+          if(onDone) onDone(null, null);
+        }
+      }, function(e){
+        showToast("⚠ Upload Drive gagal: " + (e && e.message || e), "error");
+        if(onDone) onDone(null, null);
+      });
+      return;
     }
-  });
+    const chunkData = fileBase64.substring(i*CHUNK_SIZE_BYTES, (i+1)*CHUNK_SIZE_BYTES);
+    callGAS("uploadFileChunk", {uploadId, chunkIndex:i, totalChunks, chunkData}, function(r){
+      if(!r || !r.success){
+        showToast("⚠ Gagal mengirim bagian "+(i+1)+"/"+totalChunks+" dari "+fileName, "error");
+        if(onDone) onDone(null, null);
+        return;
+      }
+      if(onProgress) onProgress(Math.round(((i+1)/totalChunks)*100));
+      sendChunk(i+1);
+    }, function(e){
+      showToast("⚠ Koneksi gagal saat mengirim "+fileName+" (bagian "+(i+1)+"/"+totalChunks+")", "error");
+      if(onDone) onDone(null, null);
+    });
+  }
+  sendChunk(0);
 }
 
 /* ── Rekap status ceklist ke Sheet ── */
@@ -2307,7 +2474,7 @@ function uploadDokumenWajib(kat, namaDokumen){
         kat, opdId:"", opdNama:"(General)"});
       saveToLocal(); renderChecklist(); renderDashboardStats();
       showToast(namaDokumen+" berhasil diupload · "+fmtFileSize(file.size));
-      // Arsip ke Drive + rekap Sheet
+      // Arsip ke Drive + rekap Sheet (otomatis chunked jika file besar)
       gasUpload(ev.target.result, file.name, file.type||"application/octet-stream",
         selectedYear, "General", kat, namaDokumen,
         function(driveId, driveUrl){
@@ -2320,7 +2487,8 @@ function uploadDokumenWajib(kat, namaDokumen){
             saveToLocal();
           }
           gasSaveChecklist(selectedYear,"","General",kat,namaDokumen,"lengkap",file.name);
-        }
+        },
+        function(pct){ if(file.size > CHUNK_SIZE_BYTES) showToast("Mengunggah "+namaDokumen+"… "+pct+"%"); }
       );
     };
     reader.readAsDataURL(file);
@@ -2348,7 +2516,9 @@ function deleteDokumenWajib(kat, namaDokumen){
 function viewDokumenWajib(kat, nama){
   let d = dokumenFiles[selectedYear]?.[kat]?.[nama];
   if(d?.fileData){
-    openPreviewModal(d.fileData, d.fileName, d.fileSize);
+    openPreviewModal(d.fileData, d.fileName, d.fileSize, d.driveFileId);
+  } else if(d?.driveFileId){
+    openPreviewModal(null, d.fileName||nama, d.fileSize, d.driveFileId);
   } else if(d?.driveFileUrl){
     window.open(d.driveFileUrl.replace("/view","?usp=sharing"), "_blank");
   } else {
@@ -2398,7 +2568,8 @@ function uploadOPDDoc(opdId, kat, namaDokumen){
             saveToLocal();
           }
           gasSaveChecklist(selectedYear,opdId,opd?.nama||opdId,kat,namaDokumen,"lengkap",file.name);
-        }
+        },
+        function(pct){ if(file.size > CHUNK_SIZE_BYTES) showToast("Mengunggah "+namaDokumen+"… "+pct+"%"); }
       );
     };
     reader.readAsDataURL(file);
@@ -2409,7 +2580,8 @@ function uploadOPDDoc(opdId, kat, namaDokumen){
 /* ── VIEW OPD DOC — lokal dulu, fallback Drive ── */
 function viewOPDDoc(opdId, kat, nama){
   let d = opdDokumenFiles[selectedYear]?.[opdId]?.[kat]?.[nama];
-  if(d?.fileData){ openPreviewModal(d.fileData, d.fileName, d.fileSize); }
+  if(d?.fileData){ openPreviewModal(d.fileData, d.fileName, d.fileSize, d.driveFileId); }
+  else if(d?.driveFileId){ openPreviewModal(null, d.fileName||nama, d.fileSize, d.driveFileId); }
   else if(d?.driveFileUrl){ window.open(d.driveFileUrl.replace("/view","?usp=sharing"),"_blank"); }
   else { openPreviewModal(null, d?.fileName||nama, 0); }
 }
@@ -2465,7 +2637,8 @@ function uploadDocument(){
       tahun, opd?.nama||opdId, type, file.name,
       function(driveId, driveUrl){
         if(driveId){ doc.driveFileId=driveId; doc.driveFileUrl=driveUrl; saveToLocal(); }
-      }
+      },
+      function(pct){ if(file.size > CHUNK_SIZE_BYTES) showToast("Mengunggah "+file.name+"… "+pct+"%"); }
     );
   };
   reader.readAsDataURL(file);
@@ -2475,8 +2648,8 @@ function uploadDocument(){
 function viewArsipDoc(id){
   let d = [...dokumenPerencanaan,...dokumenPenganggaran,...dokumenPendukung].find(d=>d.id===id);
   if(!d) return;
-  if(d.fileData){ openPreviewModal(d.fileData, d.fileName||d.nama, d.fileSize||0); }
-  else if(d.driveFileUrl){ window.open(d.driveFileUrl.replace("/view","?usp=sharing"),"_blank"); }
+  if(d.fileData){ openPreviewModal(d.fileData, d.fileName||d.nama, d.fileSize||0, d.driveFileId); }
+  else if(d.driveFileId){ openPreviewModal(null, d.fileName||d.nama, d.fileSize||0, d.driveFileId); }
   else { openPreviewModal(null, d.fileName||d.nama, 0); }
 }
 
